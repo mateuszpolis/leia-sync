@@ -1,8 +1,8 @@
 # /// script
 # requires-python = ">=3.11"
-# dependencies = ["requests", "beautifulsoup4", "markdownify"]
+# dependencies = ["requests", "beautifulsoup4", "markdownify", "msal", "msal-extensions"]
 # ///
-"""Read-only mirror of a student's LeIA (Moodle) courses into local folders. See README.md."""
+"""Read-only mirror of a student's LeIA (Moodle) courses and Outlook mail into local folders. See README.md."""
 
 import argparse
 import hashlib
@@ -14,13 +14,15 @@ import sys
 import time
 import tomllib
 import unicodedata
-from datetime import datetime
+from datetime import date, datetime, timedelta
 from pathlib import Path
-from urllib.parse import parse_qs, unquote, urljoin, urlparse
+from urllib.parse import parse_qs, quote, unquote, urljoin, urlparse
 
 import requests
 from bs4 import BeautifulSoup
 from markdownify import markdownify
+
+import mail
 
 REPO = Path(__file__).resolve().parent
 
@@ -285,6 +287,9 @@ def sync_course(m, course, course_dir):
             # Intro shown on the course page; for some modules it is the only real content.
             intro = soup.select_one(f"#module-{cmid} .activity-altcontent")
             intro_md = m.to_markdown(intro, course_url, md_path, md_path.with_suffix(""))[0] if intro else ""
+            if kind == "courseheader" and intro:  # lecturer addresses, used to route mail to this course
+                contacts = {unquote(a["href"])[7:].split("?")[0].lower() for a in intro.select('a[href^="mailto:"]')}
+                m.state["course_info"][str(course["id"])]["contacts"] = sorted(contacts)
             if intro_md:
                 header += f"## On the course page\n\n{intro_md}\n\n## Activity page\n\n"
             url = cm.get("url")
@@ -381,13 +386,114 @@ def write_notifications(m):
     return new
 
 
-def write_changelog(m, new_notifications, errors):
+def mail_since(cfg, state):
+    """First day of mail to mirror: mail_since from config, else the start of the student's first term."""
+    if cfg.get("mail_since"):
+        return date.fromisoformat(str(cfg["mail_since"]))
+    if state["first_term"]:
+        year, autumn = divmod(state["first_term"], 2)
+        return date(year, 10, 1) if autumn else date(year, 2, 1)
+    return date.today() - timedelta(days=90)
+
+
+def route(addrs, subject, state, cfg):
+    """Course folder for a message, or None when no single course fits best."""
+    for key, folder in cfg.get("mail_routes", {}).items():
+        if key.lower() in addrs or key.lower() in subject.lower():
+            return folder
+    words, scores = f"-{slug(subject, 1000)}-", {}
+    for cid, info in state["course_info"].items():
+        score = 2 * bool(set(info.get("contacts", ())) & set(addrs))
+        score += 2 * (f"-{slug(info['name'], 200)}-" in words)
+        score += bool(info.get("code") and re.search(rf"\b{re.escape(info['code'])}\b", subject))
+        if score and cid in state["courses"]:
+            scores[state["courses"][cid]] = score
+    best = sorted(scores.values(), reverse=True)
+    return max(scores, key=scores.get) if best and best[0] > (best[1:] or [0])[0] else None
+
+
+def save_mail(root, msg, folder, is_sent, mid, state, cfg, max_bytes):
+    """Write one message and its attachments into its course's mail/ folder (root mail/ if none). Returns its index entry."""
+    subject, when = mail.subject(msg), mail.sent_at(msg)
+    course = route(mail.addresses(msg, "From", "To", "Cc"), subject, state, cfg)
+    stem, n = f"{when:%Y-%m-%d-%H%M}-{slug(subject, 50)}", 1
+    md = root / (course or "") / "mail" / f"{stem}.md"
+    while md.exists() or md.with_suffix("").exists():
+        n += 1
+        md = md.with_name(f"{stem}-{n}.md")
+    files = []
+    for name, data in mail.attachments(msg):
+        if len(data) > max_bytes:
+            files.append((name, None))
+            continue
+        md.with_suffix("").mkdir(parents=True, exist_ok=True)
+        (md.with_suffix("") / name).write_bytes(data)
+        files.append((name, quote(f"{md.stem}/{name}")))
+    md.parent.mkdir(parents=True, exist_ok=True)
+    md.write_text(mail.render(msg, f'Outlook, folder "{folder}", Message-ID {mid}', files))
+    who = msg["To"] if is_sent else msg["From"]
+    return {"path": str(md.relative_to(root)), "when": f"{when:%Y-%m-%d %H:%M}", "sent": is_sent, "who": str(who or ""), "subject": subject, "course": course}
+
+
+def sync_mail(cfg, root, state, max_bytes):
+    """Mirror mail that arrived or was sent since the last run. Returns (changelog lines, errors)."""
+    path = root / ".mail-sync-state.json"
+    ms = {"folders": {}, "messages": {}} | (json.loads(path.read_text()) if path.exists() else {})
+    new, errors = [], []
+    try:
+        imap = mail.connect(cfg)
+    except Exception as e:
+        return [], [f"Mail: {e}"]
+    try:
+        for raw, folder, is_sent in mail.folders(imap):
+            try:
+                validity = mail.examine(imap, raw)
+                seen = ms["folders"].get(raw)
+                if seen and seen["uidvalidity"] == validity:
+                    uids = [u for u in mail.uids(imap, "UID", f"{seen['last_uid'] + 1}:*") if u > seen["last_uid"]]
+                else:  # first run, or the server renumbered the folder
+                    seen = ms["folders"][raw] = {"uidvalidity": validity, "last_uid": 0}
+                    uids = mail.uids(imap, "SINCE", mail.imap_date(mail_since(cfg, state)))
+                ids = mail.fetch(imap, uids, "(UID BODY.PEEK[HEADER.FIELDS (MESSAGE-ID)])")
+            except Exception as e:
+                errors.append(f"Mail folder {folder}: {type(e).__name__}: {e}")
+                continue
+            for uid in uids:
+                mid = str(mail.parse(ids.get(uid, b""))["Message-ID"] or "").strip() or f"{raw}/{validity}/{uid}"
+                try:
+                    if mid not in ms["messages"]:  # a message moved between folders is mirrored once
+                        msg = mail.parse(mail.fetch(imap, [uid], "(UID BODY.PEEK[])")[uid])
+                        e = ms["messages"][mid] = save_mail(root, msg, folder, is_sent, mid, state, cfg, max_bytes)
+                        new.append(f"{e['when']} {'→' if is_sent else '←'} {e['who']}: {e['subject']} ({e['course'] or 'mail'})")
+                except Exception as e:  # one broken message must not stop the rest
+                    errors.append(f"Mail {folder} UID {uid}: {type(e).__name__}: {e}")
+                seen["last_uid"] = uid
+                if len(new) % 25 == 0:
+                    path.write_text(json.dumps(ms, indent=1))
+            path.write_text(json.dumps(ms, indent=1))
+    finally:
+        imap.logout()
+    write_mail_index(root, ms["messages"])
+    return new, errors
+
+
+def write_mail_index(root, messages):
+    cell = lambda s: s.replace("|", "\\|").replace("\n", " ")[:80]
+    rows = ["# Mail\n", "Mirrored from Outlook by leia-sync, newest first (← received, → sent). Do not edit.\n", "| When | | From / To | Subject | Course | File |", "|---|---|---|---|---|---|"]
+    for e in sorted(messages.values(), key=lambda e: e["when"], reverse=True):
+        rows.append(f"| {e['when']} | {'→' if e['sent'] else '←'} | {cell(e['who'])} | {cell(e['subject'])} | {(e['course'] or '').split('/')[-1]} | [open]({quote(e['path'])}) |")
+    (root / "MAIL.md").write_text("\n".join(rows) + "\n")
+
+
+def write_changelog(m, new_notifications, new_mail, errors):
     groups = {k: [p for kind, p in m.changes if kind == k and p not in ("TIMELINE.md",)] for k in ("new", "changed", "removed")}
     entry = [f"## {datetime.now():%Y-%m-%d %H:%M}\n"]
     for k, paths in groups.items():
         entry += [f"### {k.capitalize()} ({len(paths)})\n", *[f"- {p}" for p in paths], ""] if paths else []
     if new_notifications:
         entry += [f"### New notifications ({len(new_notifications)})\n", *[f"- {n}" for n in new_notifications], ""]
+    if new_mail:
+        entry += [f"### New mail ({len(new_mail)})\n", *[f"- {x}" for x in new_mail], ""]
     if errors:
         entry += ["### Errors\n", *[f"- {e}" for e in errors], ""]
     if len(entry) == 1:
@@ -411,7 +517,8 @@ def password_for(cfg):
 def main():
     ap = argparse.ArgumentParser(description=__doc__)
     ap.add_argument("--selftest", action="store_true", help="check the safety rules and semester logic, no network")
-    ap.add_argument("--course", type=int, help="sync only this course id (debugging)")
+    ap.add_argument("--course", type=int, help="sync only this course id (debugging); skips mail")
+    ap.add_argument("--mail-only", action="store_true", help="sync only Outlook mail, not LeIA")
     args = ap.parse_args()
     if args.selftest:
         return selftest()
@@ -420,9 +527,29 @@ def main():
     cfg |= tomllib.loads((REPO / "config.toml").read_text())
     root = (REPO / cfg["data_dir"]).resolve()
     state_path = root / ".leia-sync-state.json"
-    state = {"files": {}, "notifications": [], "courses": {}, "first_term": None}
+    state = {"files": {}, "notifications": [], "courses": {}, "course_info": {}, "first_term": None}
     state |= json.loads(state_path.read_text()) if state_path.exists() else {}
 
+    if args.mail_only:
+        if not any("contacts" in i for i in state["course_info"].values()):  # mail is filed once, never re-routed
+            sys.exit("Run a full `uv run leia_sync.py` once first: sorting mail into courses needs the lecturers' addresses from LeIA.")
+        m, new_notifications, errors = Mirror(None, root, state, cfg["max_file_mb"]), [], []
+    else:
+        m, new_notifications, errors = sync_leia(cfg, root, state, args.course)
+    new_mail = []
+    if cfg.get("mail_user") and not args.course:
+        new_mail, mail_errors = sync_mail(cfg, root, state, m.max_bytes)
+        errors += mail_errors
+        skill = root / ".claude" / "skills" / "outlook-mail" / "SKILL.md"
+        skill.parent.mkdir(parents=True, exist_ok=True)
+        skill.write_text((REPO / "templates" / "skills" / "outlook-mail" / "SKILL.md").read_text().replace("{{REPO}}", str(REPO)))
+    print(write_changelog(m, new_notifications, new_mail, errors))
+    state_path.write_text(json.dumps(state, indent=1))
+    sys.exit(1 if errors else 0)
+
+
+def sync_leia(cfg, root, state, only_course):
+    """Mirror every enrolled course, the timeline and notifications. Returns (mirror, new notifications, errors)."""
     c = Client(cfg["base_url"])
     c.login(cfg["username"], password_for(cfg), cfg["cas_host"])
     m = Mirror(c, root, state, cfg["max_file_mb"])
@@ -434,10 +561,12 @@ def main():
 
     errors, synced = [], []
     for course in courses:
-        if args.course and course["id"] != args.course:
+        if only_course and course["id"] != only_course:
             continue
         # Folder is fixed on first sight so a renamed course keeps its work/ folder.
         folder = state["courses"].setdefault(str(course["id"]), f"semestr-{semester_number(course['shortname'], course['fullname'], first)}/{slug(TERM.sub('', course['fullname']))}")
+        code = course["shortname"].split("#")[0].split("-")[-1]
+        state["course_info"].setdefault(str(course["id"]), {}).update(name=TERM.sub("", course["fullname"]).strip(" ()"), code=code if re.fullmatch(r"[A-Z]{3,}", code) else "")
         try:
             synced.append((*sync_course(m, course, root / folder), course))
         except Exception as e:  # one broken course must not stop the others
@@ -449,13 +578,11 @@ def main():
         m.prune(leia)
     write_timeline(m, events)
     new_notifications = write_notifications(m)
-    if not args.course:
+    if not only_course:
         # List every course, not just synced ones, so a network error doesn't drop a course from the index.
         rows = [f"- **{x['fullname']}** ({x['shortname']}): `{f}/`, [index]({f}/leia/README.md), [tasks]({f}/leia/tasks.md)" for x in courses if (f := state["courses"][str(x["id"])])]
         (root / "CLAUDE.md").write_text((REPO / "templates" / "CLAUDE.md").read_text().replace("{{COURSES}}", "\n".join(rows)))
-    print(write_changelog(m, new_notifications, errors))
-    state_path.write_text(json.dumps(state, indent=1))
-    sys.exit(1 if errors else 0)
+    return m, new_notifications, errors
 
 
 def selftest():
@@ -490,6 +617,18 @@ def selftest():
     assert file_parts("https://x/pluginfile.php/9/mod_book/chapter/12/obraz.png") != file_parts("https://x/pluginfile.php/9/mod_book/chapter/13/obraz.png")
     assert file_parts("https://x/pluginfile.php/9/mod_assign/intro/0/x.png") == ["x.png"]
     assert THEME_REV.sub(r"\1", "https://x/theme/image.php/okno/booktool_print/1796712448/book") == "https://x/theme/image.php/okno/booktool_print/book"
+
+    st = {"first_term": first, "courses": {"1": "semestr-1/a", "2": "semestr-1/b"}, "course_info": {
+        "1": {"name": "Bazy danych", "code": "BDXUZ", "contacts": ["t1@pw.edu.pl", "both@pw.edu.pl"]},
+        "2": {"name": "Metody numeryczne", "code": "", "contacts": ["both@pw.edu.pl"]}}}
+    assert route(["t1@pw.edu.pl"], "Kolokwium", st, {}) == "semestr-1/a"
+    assert route(["both@pw.edu.pl"], "Kolokwium", st, {}) is None  # teaches both: no guess
+    assert route(["both@pw.edu.pl"], "Re: Metody numeryczne - projekt", st, {}) == "semestr-1/b"
+    assert route(["x@y.pl"], "[BDXUZ] pytanie", st, {}) == "semestr-1/a" and route(["x@y.pl"], "bdxuz", st, {}) is None
+    assert route(["x@y.pl"], "Bazy danych rozproszone", st, {}) == "semestr-1/a" and route(["x@y.pl"], "Hurtownie danych", st, {}) is None
+    assert route(["t1@pw.edu.pl"], "x", st, {"mail_routes": {"t1@pw.edu.pl": "semestr-1/b"}}) == "semestr-1/b"
+    assert mail_since({}, st) == date(2026, 10, 1) and mail_since({"mail_since": "2025-02-20"}, st) == date(2025, 2, 20)
+    mail.selftest()
     print("selftest ok")
 
 

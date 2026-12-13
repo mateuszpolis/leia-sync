@@ -10,3 +10,12 @@ keychain_service = "leia-sync"
 
 # Where semester/course folders are written. Relative paths resolve from this repo.
 data_dir = ".."
+
+# Optional: also mirror your PW Outlook mail (read-only). Address = USOS id padded to 8 digits.
+# Then sign in once: uv run mail.py login
+# mail_user = "01234567@pw.edu.pl"
+# First day to mirror. Default: the start of your first term.
+# mail_since = "2026-10-01"
+# Send mail matching an address or subject text to a course folder when the automatic match fails.
+# [mail_routes]
+# "someone@pw.edu.pl" = "semestr-1/some-course"

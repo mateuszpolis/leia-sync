@@ -5,3 +5,5 @@ __pycache__/
 last-run.md
 docs/research/
 runs.log
+.mail-token*
+.mail-login-flow.json

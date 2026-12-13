@@ -2,7 +2,8 @@
 
 Mirrors your courses from LeIA (`leia.pw.edu.pl`, PW's Moodle) into local folders:
 one folder per semester, one per course, plus a timeline of deadlines and a changelog.
-It only reads. It never submits an assignment, starts a test or joins a meeting.
+Optionally it also mirrors your PW Outlook mail, sorted into the course folders.
+It only reads. It never submits an assignment, starts a test, joins a meeting or sends an email.
 
 ## Setup
 
@@ -52,7 +53,31 @@ uv run leia_sync.py              # full sync; prints what changed
 [uv](https://docs.astral.sh/uv/) installs the Python dependencies on its own. The first run
 downloads every file (lecture videos included), later runs only fetch what changed.
 
-### 4. Daily schedule
+### 4. Email (optional)
+
+PW student mail is Microsoft 365 with Authenticator sign-in. The sync reads it over IMAP, signing in
+as Thunderbird (an app PW already approved). The sign-in token only allows reading mail over IMAP,
+so it cannot send. Folders are opened read-only, so unread mail stays unread.
+
+1. Add `mail_user = "<usos id padded to 8 digits>@pw.edu.pl"` to `config.toml`.
+2. Sign in once:
+
+   ```sh
+   uv run mail.py login
+   ```
+
+   Your browser opens. Sign in with password and Authenticator. The browser ends on a page that
+   fails to load (`https://localhost/...`): copy its address and paste it into the terminal.
+   The token is kept in the Keychain. When macOS asks, choose "Always Allow".
+3. Run a full `uv run leia_sync.py`. It mirrors LeIA first, which collects the lecturers' addresses
+   used to sort mail into courses. Then it mirrors mail from the start of your first term
+   (`mail_since` in `config.toml` changes that). Later runs, and `--mail-only`, fetch only new mail.
+
+Repeat step 2 when a run reports "Mail sign-in needed": after about 90 days without a run, or
+when PW forces a new sign-in. Mail that lands in the wrong course can be pinned with `[mail_routes]`
+(see `config.example.toml`). `uv run mail.py search --help` searches the live mailbox.
+
+### 5. Daily schedule
 
 The scheduled job is a Claude Code agent that runs the script, summarises what changed and
 what is due, and can repair the script if LeIA's layout changes. Its instructions are in
@@ -90,6 +115,9 @@ Cloud-hosted schedules do not work: they cannot reach your Keychain.
   TIMELINE.md        every deadline, test window and meeting, upcoming first
   CHANGELOG.md       what each sync found new, changed or removed
   NOTIFICATIONS.md   LeIA notifications with full text
+  MAIL.md            mirrored email, newest first (if mail is on)
+  mail/              email that matched no single course
+  .claude/skills/outlook-mail/   skill that lets Claude search and refresh mail
   semestr-1/
     <course>/
       leia/          mirror of the course. Overwritten on every sync, do not edit.
@@ -97,6 +125,7 @@ Cloud-hosted schedules do not work: they cannot reach your Keychain.
         tasks.md     assignments and tests with deadline and status
         grades.md
         sections/NN-<section>/MM-<activity>.md   plus a same-named folder with its files
+      mail/          email about this course: one .md per message, attachments in a same-named folder
       work/          yours: solutions/, research/, notes.md. Never touched by the sync.
 ```
 
@@ -118,4 +147,5 @@ A course keeps its folder even if it is renamed on LeIA.
 ## Maintaining it
 
 - `docs/platform.md`: how LeIA is built, which endpoints work, what must never be requested.
-- `templates/CLAUDE.md`: source of the generated `CLAUDE.md`.
+- `docs/mail.md`: how PW mail sign-in works and what must never be sent to the server.
+- `templates/CLAUDE.md`, `templates/skills/outlook-mail/SKILL.md`: sources of the generated guidance.
