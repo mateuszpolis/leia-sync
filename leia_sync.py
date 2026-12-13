@@ -396,15 +396,16 @@ def mail_since(cfg, state):
     return date.today() - timedelta(days=90)
 
 
-def route(addrs, subject, state, cfg):
+def route(addrs, subject, state, cfg, body=""):
     """Course folder for a message, or None when no single course fits best."""
     for key, folder in cfg.get("mail_routes", {}).items():
         if key.lower() in addrs or key.lower() in subject.lower():
             return folder
-    words, scores = f"-{slug(subject, 1000)}-", {}
+    words, text, scores = f"-{slug(subject, 1000)}-", f"-{slug(body, 10**6)}-", {}
     for cid, info in state["course_info"].items():
+        name = f"-{slug(info['name'], 200)}-"
         score = 2 * bool(set(info.get("contacts", ())) & set(addrs))
-        score += 2 * (f"-{slug(info['name'], 200)}-" in words)
+        score += 2 * (name in words) + (name in text)  # LeIA's assignment mails name the course only in the body
         score += bool(info.get("code") and re.search(rf"\b{re.escape(info['code'])}\b", subject))
         if score and cid in state["courses"]:
             scores[state["courses"][cid]] = score
@@ -415,7 +416,7 @@ def route(addrs, subject, state, cfg):
 def save_mail(root, msg, folder, is_sent, mid, state, cfg, max_bytes):
     """Write one message and its attachments into its course's mail/ folder (root mail/ if none). Returns its index entry."""
     subject, when = mail.subject(msg), mail.sent_at(msg)
-    course = route(mail.addresses(msg, "From", "To", "Cc"), subject, state, cfg)
+    course = route(mail.addresses(msg, "From", "To", "Cc"), subject, state, cfg, mail.body(msg))
     stem, n = f"{when:%Y-%m-%d-%H%M}-{slug(subject, 50)}", 1
     md = root / (course or "") / "mail" / f"{stem}.md"
     while md.exists() or md.with_suffix("").exists():
@@ -627,6 +628,8 @@ def selftest():
     assert route(["x@y.pl"], "[BDXUZ] pytanie", st, {}) == "semestr-1/a" and route(["x@y.pl"], "bdxuz", st, {}) is None
     assert route(["x@y.pl"], "Bazy danych rozproszone", st, {}) == "semestr-1/a" and route(["x@y.pl"], "Hurtownie danych", st, {}) is None
     assert route(["t1@pw.edu.pl"], "x", st, {"mail_routes": {"t1@pw.edu.pl": "semestr-1/b"}}) == "semestr-1/b"
+    assert route(["x@y.pl"], "Termin: Zadanie 07", st, {}, "zadania w kursie Bazy\ndanych (2026Z)") == "semestr-1/a"
+    assert route(["x@y.pl"], "Newsletter", st, {}, "Bazy danych i Metody numeryczne") is None
     assert mail_since({}, st) == date(2026, 10, 1) and mail_since({"mail_since": "2025-02-20"}, st) == date(2025, 2, 20)
     mail.selftest()
     print("selftest ok")
