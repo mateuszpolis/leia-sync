@@ -42,6 +42,8 @@ CHILD = re.compile(r"/mod/forum/discuss\.php\?d=\d+$|/mod/quiz/review\.php\?atte
 SKIP_MODULES = {"scheduler", "lti"}
 # Rows whose text changes every day without the task changing.
 VOLATILE = re.compile(r"Pozostały czas|Pozostało|Time remaining|temu\b", re.I)
+# Icon URLs carry the theme revision, which changes on every cache purge.
+THEME_REV = re.compile(r"(/theme/image\.php/[^/]+/[^/]+/)\d+/")
 TERM = re.compile(r"(\d{4})([ZL])\b")
 
 
@@ -155,7 +157,7 @@ class Mirror:
         text = re.sub(r"[?&]sesskey=\w+", "", text).rstrip() + "\n"
         self.written.add(path)
         old = path.read_text() if path.exists() else None
-        strip = lambda t: "\n".join(l for l in t.splitlines() if not VOLATILE.search(l))
+        strip = lambda t: "\n".join(l for l in THEME_REV.sub(r"\1", t).splitlines() if not VOLATILE.search(l))
         if old is None:
             self.changes.append(("new", self.rel(path)))
         elif strip(old) != strip(text):
@@ -448,7 +450,8 @@ def main():
     write_timeline(m, events)
     new_notifications = write_notifications(m)
     if not args.course:
-        rows = [f"- **{x['fullname']}** ({x['shortname']}): `{m.rel(leia.parent)}/`, [index]({m.rel(leia)}/README.md), [tasks]({m.rel(leia)}/tasks.md)" for leia, _, x in synced]
+        # List every course, not just synced ones, so a network error doesn't drop a course from the index.
+        rows = [f"- **{x['fullname']}** ({x['shortname']}): `{f}/`, [index]({f}/leia/README.md), [tasks]({f}/leia/tasks.md)" for x in courses if (f := state["courses"][str(x["id"])])]
         (root / "CLAUDE.md").write_text((REPO / "templates" / "CLAUDE.md").read_text().replace("{{COURSES}}", "\n".join(rows)))
     print(write_changelog(m, new_notifications, errors))
     state_path.write_text(json.dumps(state, indent=1))
@@ -486,6 +489,7 @@ def selftest():
     assert file_parts("https://x/pluginfile.php/9/mod_resource/content/3/a%20b.pdf") == ["a b.pdf"]
     assert file_parts("https://x/pluginfile.php/9/mod_book/chapter/12/obraz.png") != file_parts("https://x/pluginfile.php/9/mod_book/chapter/13/obraz.png")
     assert file_parts("https://x/pluginfile.php/9/mod_assign/intro/0/x.png") == ["x.png"]
+    assert THEME_REV.sub(r"\1", "https://x/theme/image.php/okno/booktool_print/1796712448/book") == "https://x/theme/image.php/okno/booktool_print/book"
     print("selftest ok")
 
 

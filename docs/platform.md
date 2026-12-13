@@ -85,6 +85,7 @@ The only POSTs are the CAS login and the four AJAX methods in `AJAX_READ_ONLY`.
 ## Noise that is filtered
 
 Moodle randomises `mailto:` percent-encoding and assignment `useridlistid` tokens on each
-load, and "Pozostały czas" counts down. The script normalises or ignores these so the changelog
+load, and "Pozostały czas" counts down. Icon URLs (`/theme/image.php/okno/<component>/<rev>/...`)
+change on every theme cache purge, which touches nearly every page; `THEME_REV` ignores the rev. The script normalises or ignores these so the changelog
 only reports real changes. If a run reports changes when nothing changed, diff two runs and
 extend `VOLATILE` or the link clean-up in `to_markdown`.
